@@ -65,7 +65,7 @@ jobs:
         job:
           - {
               target: aarch64-apple-darwin,
-              os: macos-26,
+              os: rdgen-mac, # self-hosted runner (MacBook, Apple Silicon)
               # extra-build-args: "--disable-flutter-texture-render", # disable this for mac, because we see a lot of users reporting flickering both on arm and x64, and we can not confirm if texture rendering has better performance if htere is no vram, https://github.com/rustdesk/rustdesk/issues/6296
               extra-build-args: "--screencapturekit",
               extra-cargo-features: ",screencapturekit",
@@ -76,9 +76,17 @@ jobs:
       STATUS_URL: "${{ secrets.GENURL }}/updategh"
 
     steps:
+      - name: Keep Mac awake during build (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          # Prevent idle/system sleep while the job runs (max 4 hours).
+          # The runner kills this process when the job ends.
+          nohup caffeinate -ims -t 14400 >/dev/null 2>&1 &
+
       - name: Checkout Repository
         uses: actions/checkout@v7
-        
+
       - uses: actions/download-artifact@v8
         with:
           name: encrypted-secrets-zip
@@ -309,10 +317,17 @@ jobs:
           # Do NOT use `brew install nasm` which installs NASM 3.x.
           # NASM 3.x is a complete rewrite with incompatible CLI options and removed features.
           # aom and other multimedia libraries require NASM 2.x for x86/x86_64 assembly.
-          wget https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip
-          unzip nasm-2.16.03-macosx.zip
-          sudo cp nasm-2.16.03/nasm /usr/local/bin/nasm
-          nasm --version
+          # Installed into the runner tool cache instead of /usr/local/bin,
+          # so no sudo is needed (self-hosted) and it is reused between runs.
+          NASM_DIR="$RUNNER_TOOL_CACHE/nasm-2.16.03"
+          if [ ! -x "$NASM_DIR/nasm" ]; then
+            wget https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip
+            unzip -o nasm-2.16.03-macosx.zip
+            mkdir -p "$NASM_DIR"
+            cp nasm-2.16.03/nasm nasm-2.16.03/ndisasm "$NASM_DIR/"
+          fi
+          echo "$NASM_DIR" >> $GITHUB_PATH
+          "$NASM_DIR/nasm" --version
 
       - name: Install flutter
         uses: subosito/flutter-action@v2
@@ -342,6 +357,9 @@ jobs:
             components: "rustfmt"
   
       - uses: Swatinem/rust-cache@v2
+        # Self-hosted: ~/.cargo persists locally; uploading target/ to the
+        # GitHub cache would only cost upload time.
+        if: runner.environment == 'github-hosted'
         with:
           prefix-key: ${{ matrix.job.os }}
 
@@ -530,6 +548,7 @@ jobs:
           path: ./
 
       - name: Restore vcpkg installed cache
+        if: runner.environment == 'github-hosted'
         uses: actions/cache@v6
         with:
           path: ${{ github.workspace }}/installed
@@ -541,10 +560,16 @@ jobs:
         uses: lukka/run-vcpkg@v11
         with:
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
-          doNotCache: false
+          doNotCache: ${{ runner.environment == 'self-hosted' }}
 
       - name: Install vcpkg dependencies
         run: |
+          if [ "$RUNNER_ENVIRONMENT" = "self-hosted" ]; then
+            # Local vcpkg binary cache: ffmpeg/aom/libvpx/opus are only
+            # compiled on the first run, later runs reuse the packages.
+            mkdir -p "$RUNNER_TOOL_CACHE/vcpkg-archives"
+            export VCPKG_BINARY_SOURCES="clear;files,$RUNNER_TOOL_CACHE/vcpkg-archives,readwrite"
+          fi
           if ! $VCPKG_ROOT/vcpkg \
             install \
             --x-install-root="$VCPKG_ROOT/installed"; then
@@ -560,6 +585,7 @@ jobs:
           head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet }}-rel-out.log" || true
 
       - name: Save vcpkg installed cache
+        if: runner.environment == 'github-hosted'
         uses: actions/cache/save@v6
         continue-on-error: true
         with:
@@ -601,10 +627,13 @@ jobs:
         if: env.MACOS_P12_BASE64 != null
         shell: bash
         run: |
-          pushd /tmp
+          # Tool cache instead of /usr/local/bin (root-owned on a self-hosted Mac).
+          pushd "$RUNNER_TEMP"
           wget https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.22.0/apple-codesign-0.22.0-macos-universal.tar.gz
           tar -zxvf apple-codesign-0.22.0-macos-universal.tar.gz
-          mv apple-codesign-0.22.0-macos-universal/rcodesign /usr/local/bin
+          mkdir -p "$RUNNER_TOOL_CACHE/rcodesign"
+          mv -f apple-codesign-0.22.0-macos-universal/rcodesign "$RUNNER_TOOL_CACHE/rcodesign/"
+          echo "$RUNNER_TOOL_CACHE/rcodesign" >> $GITHUB_PATH
           popd
 
       - name: Install build runtime
@@ -744,7 +773,7 @@ jobs:
 
       - name: Create DMG
         run: |
-          cd /Users/runner/work/${{ github.event.repository.name }}/${{ github.event.repository.name }}/flutter/build/macos/Build/Products/Release
+          cd "$GITHUB_WORKSPACE/flutter/build/macos/Build/Products/Release"
           # Print directory contents for debugging
           echo "Directory contents:"
           ls -la
@@ -810,6 +839,17 @@ jobs:
             -H "Authorization: Bearer ${{ env.token }}" \
             -F "file=@$GITHUB_WORKSPACE/${{ env.filename }}-${{ matrix.job.arch }}.dmg" \
             "${{ env.apiServer }}/api/save_custom_client"
+
+      - name: Clean up workspace (self-hosted)
+        # Removes the RustDesk checkout, build output, DMG and custom_.txt
+        # (contains the client config) so nothing sensitive stays on the Mac.
+        if: always() && runner.environment == 'self-hosted'
+        continue-on-error: true
+        shell: bash
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          df -h "$GITHUB_WORKSPACE" | tail -1
 
   cleanup:
     needs: [build-for-macos]
