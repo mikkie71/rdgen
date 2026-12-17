@@ -791,7 +791,7 @@ jobs:
             exit 1
           fi
           echo "Creating DMG for ${{ env.appname }}.app"
-          create-dmg \
+          create-dmg $( [ "$RUNNER_ENVIRONMENT" = "self-hosted" ] && echo --skip-jenkins ) \
             --volname "${{ env.appname }}" \
             --window-pos 200 120 \
             --window-size 800 400 \
