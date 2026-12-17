@@ -604,6 +604,10 @@ jobs:
             sed -i -e "s/platform :osx, '.*'/platform :osx, '${MIN_MACOS_VERSION}'/" flutter/macos/Podfile
             sed -i -e "s/osx_minimum_system_version = \"[0-9]*.[0-9]*\"/osx_minimum_system_version = \"${MIN_MACOS_VERSION}\"/" Cargo.toml
             sed -i -e "s/MACOSX_DEPLOYMENT_TARGET = [0-9]*.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS_VERSION};/" flutter/macos/Runner.xcodeproj/project.pbxproj
+            # Xcode 26+/27 rejects pods with a deployment target below 12.0
+            # (FMDB 10.13, plugins 10.14). Force all pods to the app's minimum.
+            MIN="$MIN_MACOS_VERSION" perl -0pi -e 's/(flutter_additional_macos_build_settings\(target\)\n)/$1    target.build_configurations.each do |config|\n      config.build_settings["MACOSX_DEPLOYMENT_TARGET"] = "$ENV{MIN}"\n    end\n/' flutter/macos/Podfile
+            sed -n '/post_install/,$p' flutter/macos/Podfile
           fi
           sed -i -e "s/RustDesk.app/\"${{ env.appname }}.app\"/" build.py
           ./build.py --flutter --hwcodec --unix-file-copy-paste ${{ matrix.job.extra-build-args }}
@@ -843,7 +847,9 @@ jobs:
       - name: Clean up workspace (self-hosted)
         # Removes the RustDesk checkout, build output, DMG and custom_.txt
         # (contains the client config) so nothing sensitive stays on the Mac.
-        if: always() && runner.environment == 'self-hosted'
+        # Only after success: a failed build stays for inspection and is
+        # wiped by the checkout at the start of the next run.
+        if: success() && runner.environment == 'self-hosted'
         continue-on-error: true
         shell: bash
         run: |
